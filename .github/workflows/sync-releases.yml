@@ -7,7 +7,7 @@ concurrency:
   group: sync-releases
   cancel-in-progress: false
 jobs:
-  同步:
+  sync-releases:
     runs-on: ubuntu-latest
     permissions:
       contents: write
