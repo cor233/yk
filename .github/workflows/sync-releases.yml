@@ -1,5 +1,5 @@
 name: Sync Releases
-on:
+'on':
   workflow_dispatch:
   schedule:
   - cron: '23 14 * * *'
@@ -12,58 +12,57 @@ jobs:
     permissions:
       contents: write
     steps:
-    - name: 检出
+    - name: Checkout
       uses: actions/checkout@v4
       with:
         fetch-depth: 0
         fetch-tags: true
-    - name: 同步
+    - name: Sync
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TARGET_REPO: ${{ github.repository }}
       run: |
         set -euo pipefail
-        export GIT_AUTHOR_NAME=bot GIT_AUTHOR_EMAIL=bot@users.noreply.github.com
-        export GIT_COMMITTER_NAME=bot GIT_COMMITTER_EMAIL=bot@users.noreply.github.com
         git config user.name bot
         git config user.email bot@users.noreply.github.com
         git fetch --tags --force origin || true
 
+        # ===== 固定源仓库（不探测 fork 关系） =====
         SOURCE_REPO="ingriddaleusag-dotcom/Koreplay-site"
+        echo "固定源=$SOURCE_REPO 目标=$TARGET_REPO"
 
-        curl -sS -4 --fail -o p1.json -D hdr.txt -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$SOURCE_REPO/releases?per_page=100&page=1"
-        jq -e 'type=="array"' p1.json >/dev/null || { echo "API非数组"; exit 1; }
-        TOTAL=$(tr -d '\r' < hdr.txt | grep -i '^link:' | grep -o 'page=[0-9]*>; rel="last"' | grep -o '[0-9]*' | tail -1)
-        [ -n "$TOTAL" ] || TOTAL=1
-        cp p1.json all.json
-        p=2; while [ "$p" -le "$TOTAL" ]; do
-          curl -sS -4 --fail -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$SOURCE_REPO/releases?per_page=100&page=$p" -o pg.json
-          jq -s 'add' all.json pg.json > m.json && mv m.json all.json
-          p=$((p+1))
-        done
+        # ---- 通用分页抓取 ----
+        fetch_all() {
+          local url="$1" out="$2" hdr tot pg
+          hdr=$(mktemp)
+          curl -sS -4 --fail -D "$hdr" -o "$out.1" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" "${url}?per_page=100&page=1"
+          jq -e 'type=="array"' "$out.1" >/dev/null || { echo "API非数组: $url"; return 1; }
+          tot=$(tr -d '\r' < "$hdr" | grep -i '^link:' | grep -o 'page=[0-9]*>; rel="last"' | grep -o '[0-9]*' | tail -1 || true)
+          [ -n "$tot" ] || tot=1
+          cp "$out.1" "$out"; rm -f "$out.1" "$hdr"
+          pg=2; while [ "$pg" -le "$tot" ]; do
+            curl -sS -4 --fail -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" "${url}?per_page=100&page=$pg" -o "$out.pg"
+            jq -s 'add' "$out" "$out.pg" > "$out.m" && mv "$out.m" "$out"
+            pg=$((pg+1))
+          done
+        }
+
+        fetch_all "https://api.github.com/repos/$SOURCE_REPO/releases" all.json
         N=$(jq 'length' all.json); [ "$N" -gt 0 ] || { echo "0个Release"; exit 1; }
         jq 'reverse' all.json > releases.json
-        echo "got $N, oldest-first"
+        echo "源 Release 数=$N (oldest-first)"
 
-        curl -sS -4 --fail -o t1.json -D thdr.txt -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$TARGET_REPO/releases?per_page=100&page=1"
-        jq -e 'type=="array"' t1.json >/dev/null || { echo "目标API非数组"; exit 1; }
-        TTOTAL=$(tr -d '\r' < thdr.txt | grep -i '^link:' | grep -o 'page=[0-9]*>; rel="last"' | grep -o '[0-9]*' | tail -1)
-        [ -n "$TTOTAL" ] || TTOTAL=1
-        cp t1.json tall.json
-        tp=2; while [ "$tp" -le "$TTOTAL" ]; do
-          curl -sS -4 --fail -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$TARGET_REPO/releases?per_page=100&page=$tp" -o tg.json
-          jq -s 'add' tall.json tg.json > tm.json && mv tm.json tall.json
-          tp=$((tp+1))
-        done
+        fetch_all "https://api.github.com/repos/$TARGET_REPO/releases" tall.json
         jq -c 'reduce .[] as $r ({}; .[$r.tag_name] = $r)' tall.json > tmap.json
 
         C=0;S=0;F=0
-        fin() { local o="${GITHUB_STEP_SUMMARY:-/dev/null}"; { echo "## Sync Releases"; echo "|类型|数量|"; echo "|---|---|"; echo "|新建|$C|"; echo "|跳过|$S|"; echo "|失败|$F|"; } >>"$o" 2>/dev/null || true; [ "$F" -gt 0 ] && echo "❌失败$F" >>"$o" 2>/dev/null || true; }
+        fin() { local o="${GITHUB_STEP_SUMMARY:-/dev/null}"; { echo "## Sync Releases（固定源·跳过已存在）"; echo "|类型|数量|"; echo "|---|---|"; echo "|新建|$C|"; echo "|跳过(已存在)|$S|"; echo "|失败|$F|"; } >>"$o" 2>/dev/null || true; [ "$F" -gt 0 ] && echo "X失败$F" >>"$o" 2>/dev/null || true; }
         trap 'fin' EXIT
 
         dl() { local id="$1" nm="$2" od="$3"; case "$nm" in */*|*\\*|*$'\n'*|*$'\r'*|*$'\t'*|.|..) echo "  跳过非法名 $(printf %q "$nm")"; return 1;; esac; curl -fL -sS -4 -A "Mozilla/5.0" -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 3600 -o "$od/$nm" "https://api.github.com/repos/$SOURCE_REPO/releases/assets/$id" || { rm -f "$od/$nm"; return 1; }; }
         up() { local tg="$1" f="$2" i out; for i in 1 2 3; do out=$(gh release upload -R "$TARGET_REPO" --clobber -- "$tg" "$f" 2>&1) && return 0; case "$out" in *authentication*|*Authentication*|*401*|*403*|*"Bad credentials"*) printf '  认证失败: %s\n' "${out:0:200}" >&2; return 1;; esac; printf '  重试 %d/3: %s\n' "$i" "${out:0:200}" >&2; sleep 5; done; return 1; }
 
+        MARK='<!--mirror-synced-->'
         while IFS= read -r r; do
           TG=$(printf %s "$r" | jq -r '.tag_name//empty'); [ -n "$TG" ] || continue
           TI=$(printf %s "$r" | jq -r '.name//.tag_name'); BD=$(printf %s "$r" | jq -r '.body//""')
@@ -71,44 +70,31 @@ jobs:
           PD=$(printf %s "$r" | jq -r '.published_at//.created_at//""')
           W=$(mktemp -d); printf %s "$r" > "$W/src.json"; printf %s "$BD" > "$W/b.txt"
 
-          SHA=$(git rev-parse "anchor/$TG^{commit}" 2>/dev/null || true)
-          if [ -z "$SHA" ] && [ -n "$PD" ]; then
-            D=$(echo "$PD" | cut -c1-19)
-            if GIT_AUTHOR_DATE="$D +0000" GIT_COMMITTER_DATE="$D +0000" git commit -q --allow-empty -m "anchor $TG" >/dev/null 2>&1 && git tag -f "anchor/$TG" >/dev/null 2>&1 && git push -f origin "refs/tags/anchor/$TG" >/dev/null 2>&1; then
-              SHA=$(git rev-parse "anchor/$TG^{commit}" 2>/dev/null || true)
-            else
-              git tag -d "anchor/$TG" >/dev/null 2>&1 || true
-              SHA=""
-            fi
-          fi
-          echo "=== $TG 源日期=${PD:-无} 锚点=${SHA:-无} ==="
+          # 源真实发布日期写进正文首行（幂等）
+          case "$BD" in *"$MARK"*) cp "$W/b.txt" "$W/nb.txt";;
+            *) { printf '%s 原发布时间：%s（列表日期为同步日，真实发布时间以本行为准）\n\n' "$MARK" "${PD:-未知}"; cat "$W/b.txt"; } > "$W/nb.txt";; esac
 
+          echo "=== $TG 源发布=${PD:-无} ==="
+
+          # ===== 已存在：直接跳过，不比对、不更新、不动附件 =====
           EXISTING=$(jq -c --arg t "$TG" '.[$t] // empty' tmap.json)
           if [ -n "$EXISTING" ]; then
             echo "  已存在，跳过"; S=$((S+1)); rm -rf "$W"; continue
           fi
 
-          if [ -n "$SHA" ]; then
-            jq -nc --arg t "$TG" --arg n "$TI" --rawfile b "$W/b.txt" --argjson p "$PR" --argjson d "$DR" --arg c "$SHA" '{tag_name:$t,name:$n,body:$b,prerelease:$p,draft:$d,target_commitish:$c}' > "$W/c.json"
-          else
-            jq -nc --arg t "$TG" --arg n "$TI" --rawfile b "$W/b.txt" --argjson p "$PR" --argjson d "$DR" '{tag_name:$t,name:$n,body:$b,prerelease:$p,draft:$d}' > "$W/c.json"
-          fi
+          # ===== 新建：不传 target_commitish =====
+          jq -nc --arg t "$TG" --arg n "$TI" --rawfile b "$W/nb.txt" --argjson p "$PR" --argjson d "$DR" '{tag_name:$t,name:$n,body:$b,prerelease:$p,draft:$d}' > "$W/c.json"
           cc=$(curl -sS -4 -o "$W/cresp" -w "%{http_code}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" --data-binary @"$W/c.json" "https://api.github.com/repos/$TARGET_REPO/releases") || cc=000
           case "$cc" in
-            2*) echo "  创建✅"
-                jq -c --slurpfile nr "$W/cresp" 'if ($nr[0].tag_name // "") != "" then .[$nr[0].tag_name] = $nr[0] else . end' tmap.json > tm2.json && mv tm2.json tmap.json
-                ;;
-            *) echo "  创建❌($cc)"; F=$((F+1)); rm -rf "$W"; continue;;
+            2*) echo "  创建OK"
+                jq -c --slurpfile nr "$W/cresp" 'if ($nr[0].tag_name // "") != "" then .[$nr[0].tag_name] = $nr[0] else . end' tmap.json > tm2.json && mv tm2.json tmap.json ;;
+            *) echo "  创建FAIL($cc) $(head -c 160 "$W/cresp")"; F=$((F+1)); rm -rf "$W"; continue;;
           esac
           DL=$(mktemp -d -p "$W")
           while IFS= read -r a; do
             [ -z "$a" ] && continue
             an=$(jq -r .name <<<"$a"); aid=$(jq -r .id <<<"$a")
-            if dl "$aid" "$an" "$DL"; then
-              if up "$TG" "$DL/$an"; then echo "  上传✅ $an"; else echo "  上传❌ $an"; F=$((F+1)); fi
-            else
-              echo "  下载❌ $an"; F=$((F+1))
-            fi
+            if dl "$aid" "$an" "$DL" && up "$TG" "$DL/$an"; then echo "  上传OK $an"; else echo "  上传FAIL $an"; F=$((F+1)); fi
           done < <(jq -c '.assets[]?|select(.state=="uploaded")|{name,id}' "$W/src.json")
           C=$((C+1)); rm -rf "$W"
         done < <(jq -c '.[]' releases.json)
