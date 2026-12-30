@@ -1,5 +1,5 @@
 name: Sync Releases
-'on':
+on:
   workflow_dispatch:
   schedule:
   - cron: '23 14 * * *'
@@ -7,31 +7,24 @@ concurrency:
   group: sync-releases
   cancel-in-progress: false
 jobs:
-  sync:
+  同步:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-    - name: Checkout
+    - name: 检出仓库
       uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        fetch-tags: true
-    - name: Sync
+    - name: 同步发布
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TARGET_REPO: ${{ github.repository }}
       run: |
         set -euo pipefail
-        git config user.name bot
-        git config user.email bot@users.noreply.github.com
-        git fetch --tags --force origin || true
 
-        # ===== 固定源仓库（不探测 fork 关系） =====
         SOURCE_REPO="ingriddaleusag-dotcom/Koreplay-site"
-        echo "固定源=$SOURCE_REPO 目标=$TARGET_REPO"
+        [ -n "$SOURCE_REPO" ] || { echo "未找到上游仓库"; exit 1; }
+        echo "源仓库=$SOURCE_REPO 目标仓库=$TARGET_REPO"
 
-        # ---- 通用分页抓取 ----
         fetch_all() {
           local url="$1" out="$2" hdr tot pg
           hdr=$(mktemp)
@@ -46,55 +39,43 @@ jobs:
             pg=$((pg+1))
           done
         }
+        dl() { local id="$1" nm="$2" od="$3"; case "$nm" in */*|*\\*|*$'\n'*|*$'\r'*|*$'\t'*|.|..) echo "  跳过非法文件名"; return 1;; esac; curl -fL -sS -4 -A "Mozilla/5.0" -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 3600 -o "$od/$nm" "https://api.github.com/repos/$SOURCE_REPO/releases/assets/$id" || { rm -f "$od/$nm"; return 1; }; }
+        up() { local tg="$1" f="$2" i out; for i in 1 2 3; do out=$(gh release upload -R "$TARGET_REPO" --clobber -- "$tg" "$f" 2>&1) && return 0; case "$out" in *authentication*|*Authentication*|*401*|*403*|*"Bad credentials"*) printf '  认证失败\n' >&2; return 1;; esac; printf '  第%d次重试\n' "$i" >&2; sleep 5; done; return 1; }
+        delasset() { local nm="$1" aid code; aid=$(printf %s "$EXISTING" | jq -r --arg n "$nm" '[.assets[]|select(.name==$n)|.id][0] // empty'); [ -n "$aid" ] || return 1; code=$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/$TARGET_REPO/releases/assets/$aid") || code=000; case "$code" in 2*) return 0;; *) return 1;; esac; }
 
         fetch_all "https://api.github.com/repos/$SOURCE_REPO/releases" all.json
-        N=$(jq 'length' all.json); [ "$N" -gt 0 ] || { echo "0个Release"; exit 1; }
+        N=$(jq 'length' all.json); [ "$N" -gt 0 ] || { echo "源仓库0个Release"; exit 1; }
         jq 'reverse' all.json > releases.json
-        echo "源 Release 数=$N (oldest-first)"
-
+        echo "源Release数=$N 从旧到新"
         fetch_all "https://api.github.com/repos/$TARGET_REPO/releases" tall.json
         jq -c 'reduce .[] as $r ({}; .[$r.tag_name] = $r)' tall.json > tmap.json
 
         C=0;S=0;F=0
-        fin() { local o="${GITHUB_STEP_SUMMARY:-/dev/null}"; { echo "## Sync Releases（固定源·跳过已存在）"; echo "|类型|数量|"; echo "|---|---|"; echo "|新建|$C|"; echo "|跳过(已存在)|$S|"; echo "|失败|$F|"; } >>"$o" 2>/dev/null || true; [ "$F" -gt 0 ] && echo "X失败$F" >>"$o" 2>/dev/null || true; }
+        fin() { local o="${GITHUB_STEP_SUMMARY:-/dev/null}"; { echo "## 同步结果"; echo "|类型|数量|"; echo "|---|---|"; echo "|新建|$C|"; echo "|跳过(已存在)|$S|"; echo "|失败|$F|"; } >>"$o" 2>/dev/null || true; [ "$F" -gt 0 ] && echo "失败$F" >>"$o" 2>/dev/null || true; }
         trap 'fin' EXIT
-
-        dl() { local id="$1" nm="$2" od="$3"; case "$nm" in */*|*\\*|*$'\n'*|*$'\r'*|*$'\t'*|.|..) echo "  跳过非法名 $(printf %q "$nm")"; return 1;; esac; curl -fL -sS -4 -A "Mozilla/5.0" -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 3600 -o "$od/$nm" "https://api.github.com/repos/$SOURCE_REPO/releases/assets/$id" || { rm -f "$od/$nm"; return 1; }; }
-        up() { local tg="$1" f="$2" i out; for i in 1 2 3; do out=$(gh release upload -R "$TARGET_REPO" --clobber -- "$tg" "$f" 2>&1) && return 0; case "$out" in *authentication*|*Authentication*|*401*|*403*|*"Bad credentials"*) printf '  认证失败: %s\n' "${out:0:200}" >&2; return 1;; esac; printf '  重试 %d/3: %s\n' "$i" "${out:0:200}" >&2; sleep 5; done; return 1; }
-
         MARK='<!--mirror-synced-->'
         while IFS= read -r r; do
           TG=$(printf %s "$r" | jq -r '.tag_name//empty'); [ -n "$TG" ] || continue
           TI=$(printf %s "$r" | jq -r '.name//.tag_name'); BD=$(printf %s "$r" | jq -r '.body//""')
-          PR=$(printf %s "$r" | jq -r '.prerelease//false'); DR=$(printf %s "$r" | jq -r '.draft//false')
+          PR=$(printf %s "$r" | jq -r '.prerelease//false')
           PD=$(printf %s "$r" | jq -r '.published_at//.created_at//""')
           W=$(mktemp -d); printf %s "$r" > "$W/src.json"; printf %s "$BD" > "$W/b.txt"
-
-          # 源真实发布日期写进正文首行（幂等）
           case "$BD" in *"$MARK"*) cp "$W/b.txt" "$W/nb.txt";;
-            *) { printf '%s 原发布时间：%s（列表日期为同步日，真实发布时间以本行为准）\n\n' "$MARK" "${PD:-未知}"; cat "$W/b.txt"; } > "$W/nb.txt";; esac
-
+            *) { printf '%s 原发布时间：%s\n\n' "$MARK" "${PD:-未知}"; cat "$W/b.txt"; } > "$W/nb.txt";; esac
           echo "=== $TG 源发布=${PD:-无} ==="
-
-          # ===== 已存在：直接跳过，不比对、不更新、不动附件 =====
           EXISTING=$(jq -c --arg t "$TG" '.[$t] // empty' tmap.json)
-          if [ -n "$EXISTING" ]; then
-            echo "  已存在，跳过"; S=$((S+1)); rm -rf "$W"; continue
-          fi
-
-          # ===== 新建：不传 target_commitish =====
-          jq -nc --arg t "$TG" --arg n "$TI" --rawfile b "$W/nb.txt" --argjson p "$PR" --argjson d "$DR" '{tag_name:$t,name:$n,body:$b,prerelease:$p,draft:$d}' > "$W/c.json"
+          if [ -n "$EXISTING" ]; then echo "  已存在，跳过"; S=$((S+1)); rm -rf "$W"; continue; fi
+          jq -nc --arg t "$TG" --arg n "$TI" --rawfile b "$W/nb.txt" --argjson p "$PR" '{tag_name:$t,name:$n,body:$b,prerelease:$p,draft:false}' > "$W/c.json"
           cc=$(curl -sS -4 -o "$W/cresp" -w "%{http_code}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Authorization: token $GH_TOKEN" --data-binary @"$W/c.json" "https://api.github.com/repos/$TARGET_REPO/releases") || cc=000
           case "$cc" in
-            2*) echo "  创建OK"
-                jq -c --slurpfile nr "$W/cresp" 'if ($nr[0].tag_name // "") != "" then .[$nr[0].tag_name] = $nr[0] else . end' tmap.json > tm2.json && mv tm2.json tmap.json ;;
-            *) echo "  创建FAIL($cc) $(head -c 160 "$W/cresp")"; F=$((F+1)); rm -rf "$W"; continue;;
+            2*) echo "  创建成功"; jq -c --slurpfile nr "$W/cresp" 'if ($nr[0].tag_name // "") != "" then .[$nr[0].tag_name] = $nr[0] else . end' tmap.json > tm2.json && mv tm2.json tmap.json ;;
+            *) echo "  创建失败($cc)"; F=$((F+1)); rm -rf "$W"; continue;;
           esac
           DL=$(mktemp -d -p "$W")
-          while IFS= read -r a; do
-            [ -z "$a" ] && continue
-            an=$(jq -r .name <<<"$a"); aid=$(jq -r .id <<<"$a")
-            if dl "$aid" "$an" "$DL" && up "$TG" "$DL/$an"; then echo "  上传OK $an"; else echo "  上传FAIL $an"; F=$((F+1)); fi
+          while IFS= read -r a2; do
+            [ -z "$a2" ] && continue
+            an=$(jq -r .name <<<"$a2"); aid=$(jq -r .id <<<"$a2")
+            if dl "$aid" "$an" "$DL" && up "$TG" "$DL/$an"; then echo "  上传成功 $an"; else echo "  上传失败 $an"; F=$((F+1)); fi
           done < <(jq -c '.assets[]?|select(.state=="uploaded")|{name,id}' "$W/src.json")
           C=$((C+1)); rm -rf "$W"
         done < <(jq -c '.[]' releases.json)
