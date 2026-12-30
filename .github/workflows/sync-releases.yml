@@ -12,12 +12,12 @@ jobs:
     permissions:
       contents: write
     steps:
-    - name: Checkout
+    - name: 检出
       uses: actions/checkout@v4
       with:
         fetch-depth: 0
         fetch-tags: true
-    - name: Sync
+    - name: 同步
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TARGET_REPO: ${{ github.repository }}
